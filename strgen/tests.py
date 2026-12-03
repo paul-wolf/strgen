@@ -930,6 +930,40 @@ def test_uaf_bounds_attempts():
         SG(r"[\d]", uaf=1000).render_list(11, unique=True)
 
 
+def test_render_set_raises_on_infeasible_template():
+    """Only 9 strings exist, so asking for 100 must raise, not hang."""
+    with pytest.raises(SG.UniquenessError):
+        SG("[123]{2}").render_set(100)
+
+
+def test_render_set_can_exhaust_sample_space():
+    assert SG("[123]{2}", seed=1).render_set(9) == {a + b for a in "123" for b in "123"}
+
+
+def test_render_set_stall_limit():
+    """Raise after unique_attempts_factor * max(cnt, 1000) fruitless draws in a row."""
+    calls = []
+
+    def constant():
+        calls.append(1)
+        return "x"
+
+    with pytest.raises(SG.UniquenessError):
+        SG("${n}", uaf=3).render_set(2, n=constant)
+    # first round: 2 draws, 1 new string; then 1-draw rounds until 3 * 1000 stall
+    assert len(calls) == 2 + 3000
+
+
+@given(template_models)
+@settings(max_examples=50, deadline=None)
+def test_model_render_set_feasibility(model):
+    """render_set returns the whole output space, and raises if asked for more."""
+    assume(model.outputs is not None and len(model.outputs) <= 20)
+    assert SG(model.template, seed=7).render_set(len(model.outputs)) == model.outputs
+    with pytest.raises(SG.UniquenessError):
+        SG(model.template, seed=7).render_set(len(model.outputs) + 1)
+
+
 # ----- BufferedSecureRandom --------------------------------------------------
 
 

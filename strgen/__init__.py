@@ -856,17 +856,37 @@ class StringGenerator:
         This is like `render_list(n, unique=True)` but will not take a callback and returns a set.
         It will be much faster than `render_list()`.
 
-        Caution: this will not check if the solution set is
-        feasible. It will be stuck in a loop if you use a large sample space . The following
-        will never complete:
+        Feasibility is not checked up front (``count()`` can be slow on large
+        ranges). Instead, if ``unique_attempts_factor * max(cnt, 1000)`` draws
+        in a row add no new string, the template is taken to be unable to
+        produce ``cnt`` distinct strings and UniquenessError is raised. So this
+        raises rather than looping forever:
 
             SG("[123]{2}").render_set(100)
 
         """
 
         results: typing.Set = set()
+        # Stalls are measured in draws, not rounds: each round only draws the
+        # shortfall, so near the end a round is a single draw and a handful of
+        # empty rounds is normal even for feasible templates. The floor of 1000
+        # keeps small requests that need every possible output from failing
+        # while the last few rare strings are still being found.
+        stall_limit = self.unique_attempts_factor * max(cnt, 1000)
+        stalled = 0
         while len(results) < cnt:
-            results |= {self.render(**kwargs) for _ in range(cnt - len(results))}
+            before = len(results)
+            batch = cnt - before
+            results |= {self.render(**kwargs) for _ in range(batch)}
+            if len(results) > before:
+                stalled = 0
+            else:
+                stalled += batch
+                if stalled >= stall_limit:
+                    raise StringGenerator.UniquenessError(
+                        "couldn't satisfy uniqueness: %d draws in a row added no new string "
+                        "(have %d of %d)" % (stalled, before, cnt)
+                    )
 
         return results
 
