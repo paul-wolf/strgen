@@ -43,7 +43,10 @@ exclude_patterns = [".venv", "_build", "Thumbs.db", ".DS_Store"]
 # -- HTML output -------------------------------------------------------------
 
 html_theme = "sphinx_rtd_theme"
-html_static_path = ["_static"]
+
+# Show the build time in every page footer ("Last updated on ...").
+html_last_updated_fmt = "%Y-%m-%d %H:%M UTC"
+html_last_updated_use_utc = True
 html_theme_options = {
     "prev_next_buttons_location": "bottom",
     "collapse_navigation": True,
