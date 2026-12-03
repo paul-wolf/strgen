@@ -1,18 +1,26 @@
-Changes (unreleased)
+Changes 0.6.0
 ------------------------------------
 Security: BufferedSecureRandom no longer repeats output across os.fork(). A
 forked child previously inherited the parent's entropy buffer, so parent and
 child (e.g. multiprocessing workers) drew identical bytes. The buffer is now
 discarded in the child, and buffer access is locked for thread safety.
 
+Behaviour changes (hence a minor rather than a patch release):
+
+- A randomizer missing randint/choice/choices/shuffle now raises TypeError at
+  construction. The check never fired before, so such a randomizer failed
+  later, with AttributeError, at render time.
+- Reversed quantifiers such as ``{5:2}`` raise SyntaxError when the template
+  is parsed, instead of ValueError on every render.
+- render_set() no longer loops forever on a template that cannot produce the
+  requested number of distinct strings (e.g. ``SG("[123]{2}").render_set(100)``).
+  It raises UniquenessError once unique_attempts_factor * max(count, 1000)
+  draws in a row add no new string.
+
 Fixes:
 
 - seed=0 now gives a deterministic Random instead of falling back to
   SystemRandom.
-- A randomizer missing randint/choice/choices/shuffle now raises TypeError at
-  construction (the check previously never fired).
-- Reversed quantifiers such as ``{5:2}`` raise SyntaxError at parse time
-  instead of ValueError on every render.
 - Non-ASCII digits in a quantifier (e.g. ``{²}``) raise SyntaxError instead of
   a raw ValueError.
 - An oversized character range raises SyntaxError instead of bare Exception.
@@ -24,6 +32,10 @@ Fixes:
   seeded generator.
 
 Performance: render_list(unique=True) is linear rather than quadratic.
+
+Docs: note that overlapping character codes weight output like repeated ones
+(``[\l\u]`` makes uppercase letters twice as likely), and describe
+render_set()'s new stall detection.
 
 Tests: add model-based Hypothesis tests that generate random templates with an
 independent model of their valid outputs and count, and fuzz the parser.
