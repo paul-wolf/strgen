@@ -1,14 +1,24 @@
 # -*- coding: utf-8 -*-
+import gc
+import itertools
+import os
 import random
+import re
 import collections
 import statistics
+import string
+import weakref
 
-from hypothesis import given
+from hypothesis import assume, given
 import hypothesis.strategies as st
 from hypothesis import find, settings, Verbosity
 from hypothesis.strategies import lists, integers
 
+import pytest
+
 import unittest
+import strgen
+from strgen import BufferedSecureRandom
 from strgen import StringGenerator as SG
 
 SPECIAL_CHARACTERS = "{}[]()|&$-\\"
@@ -507,6 +517,473 @@ class TestParserRegressions(unittest.TestCase):
         for t in (r"[a]{x}", r"[a-]", r"[\w]{10:}"):
             with self.assertRaises(SG.SyntaxError):
                 SG(t).render()
+
+
+# ---------------------------------------------------------------------------
+# Model-based property tests: explore the template *input space*.
+#
+# A Hypothesis strategy builds random templates bottom-up and, alongside each
+# template string, an independent model of what it must produce:
+#
+#   regex     -- every render must fullmatch it
+#   outputs   -- the exact set of possible renders, when small enough to list
+#   gen_count -- the exact value count() must return (None: must raise)
+#
+# Line coverage says every branch ran; this says the generator is right across
+# combinations of escapes, ranges, shortcuts, quantifiers, nesting and operators
+# that nobody would write out by hand.
+# ---------------------------------------------------------------------------
+
+MAX_OUTPUTS = 500  # list the output set exhaustively only up to this size
+
+Model = collections.namedtuple("Model", "template regex outputs gen_count min_len max_len")
+
+
+def escape_template(text) -> str:
+    """Backslash-escape every template metacharacter in text."""
+    return "".join("\\" + c if c in SPECIAL_CHARACTERS else c for c in text)
+
+
+def bounded_product(sets):
+    """Concatenations of one member from each set, or None if too many."""
+    if any(s is None for s in sets):
+        return None
+    size = 1
+    for s in sets:
+        size *= len(s)
+    if size > MAX_OUTPUTS:
+        return None
+    return frozenset("".join(parts) for parts in itertools.product(*sets))
+
+
+# Any character except surrogates (which cannot be encoded) may appear in a
+# literal or class, metacharacters included, as long as they are escaped.
+ANY_CHAR = st.characters(blacklist_categories=("Cs",))
+# Unescaped range endpoints must not be metacharacters.
+RANGE_START = st.sampled_from(string.ascii_letters + string.digits)
+
+
+@st.composite
+def literal_models(draw):
+    text = draw(st.text(ANY_CHAR, min_size=1, max_size=5))
+    return Model(escape_template(text), re.escape(text), frozenset([text]), 1, len(text), len(text))
+
+
+@st.composite
+def class_member(draw):
+    """One piece of a [...] class: (template text, characters it contributes)."""
+    kind = draw(st.sampled_from(["char", "range", "shortcut"]))
+    if kind == "char":
+        c = draw(ANY_CHAR)
+        return escape_template(c), c
+    if kind == "range":
+        start = draw(RANGE_START)
+        end = chr(ord(start) + draw(st.integers(0, 10)))
+        assume(end not in SPECIAL_CHARACTERS)
+        chars = "".join(map(chr, range(ord(start), ord(end) + 1)))
+        if draw(st.booleans()):
+            start, end = end, start  # z-a is accepted and means a-z
+        return f"{start}-{end}", chars
+    code = draw(st.sampled_from(sorted(SG.string_code)))
+    return "\\" + code, SG.string_code[code]
+
+
+@st.composite
+def class_models(draw):
+    members = draw(st.lists(class_member(), min_size=1, max_size=3))
+    body = "".join(t for t, _ in members)
+    # Repeats are kept: count() uses the class length as the alphabet size, so a
+    # class like [a\d1] really does have 12 options, with '1' weighted double.
+    alphabet = "".join(c for _, c in members)
+    distinct = sorted(set(alphabet))
+
+    form = draw(st.sampled_from(["none", "exact", "colon", "hyphen", "open"]))
+    if form == "none":
+        lo = hi = 1
+        quantifier = ""
+    elif form == "exact":
+        lo = hi = draw(st.integers(0, 3))
+        quantifier = "{%d}" % hi
+    elif form == "open":  # {:n} means {0:n}
+        lo, hi = 0, draw(st.integers(0, 3))
+        quantifier = "{:%d}" % hi
+    else:
+        lo = draw(st.integers(0, 3))
+        hi = draw(st.integers(lo, 3))
+        quantifier = "{%d%s%d}" % (lo, ":" if form == "colon" else "-", hi)
+
+    if sum(len(distinct) ** r for r in range(lo, hi + 1)) <= MAX_OUTPUTS:
+        outputs = frozenset("".join(p) for r in range(lo, hi + 1) for p in itertools.product(distinct, repeat=r))
+    else:
+        outputs = None
+    regex = "(?:%s){%d,%d}" % ("|".join(map(re.escape, distinct)), lo, hi)
+    gen_count = sum(len(alphabet) ** r for r in range(lo, hi + 1))
+    return Model(f"[{body}]{quantifier}", regex, outputs, gen_count, lo, hi)
+
+
+def sequence_model(children):
+    counts = [c.gen_count for c in children]
+    gen_count = None
+    if None not in counts:
+        gen_count = 1
+        for c in counts:
+            gen_count *= c
+    return Model(
+        "".join(c.template for c in children),
+        "".join(c.regex for c in children),
+        bounded_product([c.outputs for c in children]),
+        gen_count,
+        sum(c.min_len for c in children),
+        sum(c.max_len for c in children),
+    )
+
+
+def alternation_model(children):
+    # Each operand is parenthesised: '|' binds only to the adjacent node.
+    outputs = None
+    if all(c.outputs is not None for c in children):
+        outputs = frozenset().union(*(c.outputs for c in children))
+    counts = [c.gen_count for c in children]
+    return Model(
+        "(%s)" % "|".join("(%s)" % c.template for c in children),
+        "(?:%s)" % "|".join("(?:%s)" % c.regex for c in children),
+        outputs,
+        None if None in counts else sum(counts),
+        min(c.min_len for c in children),
+        max(c.max_len for c in children),
+    )
+
+
+def permutation_model(children):
+    outputs = None
+    combos = bounded_product([c.outputs for c in children])
+    if combos is not None and all(len(s) <= 6 for s in combos):
+        perms = set()
+        for s in combos:
+            perms.update("".join(p) for p in itertools.permutations(s))
+        if len(perms) <= MAX_OUTPUTS:
+            outputs = frozenset(perms)
+    # count() is defined only when every operand is fixed (exactly one value)
+    gen_count = None
+    if all(c.gen_count == 1 for c in children):
+        (fixed,) = bounded_product([c.outputs for c in children])
+        gen_count = strgen.permutation_count(fixed)
+    lo = sum(c.min_len for c in children)
+    hi = sum(c.max_len for c in children)
+    return Model(
+        "(%s)" % "&".join("(%s)" % c.template for c in children),
+        # a shuffle has no compact regex; check length here, exact set via outputs
+        "(?s:.{%d,%d})" % (lo, hi),
+        outputs,
+        gen_count,
+        lo,
+        hi,
+    )
+
+
+def _combine(children):
+    group = st.lists(children, min_size=2, max_size=3)
+    return st.one_of(
+        group.map(sequence_model),
+        group.map(alternation_model),
+        group.map(permutation_model),
+    )
+
+
+template_models = st.recursive(st.one_of(literal_models(), class_models()), _combine, max_leaves=6)
+
+
+@given(template_models, st.integers(min_value=0, max_value=2**32))
+@settings(max_examples=400, deadline=None)
+def test_model_renders_match(model, seed):
+    """Every render fits the model's regex, length bounds and output set."""
+    sg = SG(model.template, seed=seed)
+    for _ in range(25):
+        s = sg.render()
+        assert re.fullmatch(model.regex, s), (model.template, s)
+        assert model.min_len <= len(s) <= model.max_len
+        if model.outputs is not None:
+            assert s in model.outputs, (model.template, s)
+
+
+@given(template_models)
+@settings(max_examples=400, deadline=None)
+def test_model_count(model):
+    """count() equals the model's generation-space size, or raises when undefined."""
+    sg = SG(model.template)
+    if model.gen_count is None:
+        with pytest.raises(NotImplementedError):
+            sg.count()
+        return
+    count = sg.count()
+    assert count == model.gen_count
+    if model.outputs is not None:
+        # count() measures ways to fill the template, so never undercounts
+        assert count >= len(model.outputs)
+
+
+@given(template_models)
+@settings(max_examples=200, deadline=None)
+def test_model_all_outputs_reachable(model):
+    """With a small output space, every listed output is actually produced."""
+    assume(model.outputs is not None and len(model.outputs) <= 20)
+    sg = SG(model.template, seed=12345)
+    seen = {sg.render() for _ in range(3000)}
+    assert seen == model.outputs
+
+
+@given(template_models, st.integers(min_value=0, max_value=2**64))
+@settings(max_examples=200, deadline=None)
+def test_model_seeded_determinism(model, seed):
+    """Same seed, same renders, for any template and any seed including 0."""
+    a = SG(model.template, seed=seed).render_list(10)
+    b = SG(model.template, seed=seed).render_list(10)
+    assert a == b
+
+
+@given(template_models, st.integers(min_value=0, max_value=1000))
+@settings(max_examples=100, deadline=None)
+def test_model_count_leaves_rng_untouched(model, seed):
+    """Calling count() must not shift a seeded generator's subsequent output."""
+    counted = SG(model.template, seed=seed)
+    try:
+        counted.count()
+    except NotImplementedError:
+        pass
+    assert counted.render_list(5) == SG(model.template, seed=seed).render_list(5)
+
+
+@given(st.text(ANY_CHAR, max_size=40))
+def test_escaped_text_round_trips(text):
+    """Any text, metacharacters included, renders back exactly once escaped."""
+    assert SG(escape_template(text)).render() == text
+
+
+# ---------------------------------------------------------------------------
+# Fuzzing: arbitrary input must parse or raise SG.SyntaxError -- nothing else.
+# ---------------------------------------------------------------------------
+
+# Weighted towards template syntax so the fuzzer reaches deep into the parser.
+TEMPLATE_ALPHABET = st.sampled_from(list(SPECIAL_CHARACTERS) + list("ab09:-_ dw$\\") + ["²", "é", "\n"])
+
+
+def max_quantifier(node) -> int:
+    if isinstance(node, SG.Sequence):
+        return max((max_quantifier(child) for child in node.seq), default=0)
+    if isinstance(node, SG.CharacterSet):
+        return node.cnt
+    return 0
+
+
+@given(st.one_of(st.text(TEMPLATE_ALPHABET, max_size=30), st.text(max_size=30)))
+@settings(max_examples=1000, deadline=None)
+def test_fuzz_parse_or_syntax_error(text):
+    try:
+        sg = SG(text)
+    except SG.SyntaxError:
+        return
+    assume(max_quantifier(sg.seq) <= 1000)  # a valid {99999999} is just slow
+    assert isinstance(sg.render(), str)
+    assert isinstance(sg.render_list(3), list)
+    try:
+        assert sg.count() >= 1
+    except NotImplementedError:
+        pass  # sources and '&' over varying operands
+
+
+# ---------------------------------------------------------------------------
+# Targeted regressions for specific defects.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("code", sorted(SG.string_code))
+def test_shortcut_draws_only_from_its_set(code):
+    result = SG(r"[\%s]{200}" % code, seed=1).render()
+    assert len(result) == 200
+    assert set(result) <= set(SG.string_code[code])
+
+
+def test_seed_zero_is_deterministic():
+    assert SG(r"[\w]{20}", seed=0).render() == SG(r"[\w]{20}", seed=0).render()
+    assert isinstance(SG(r"[\w]", seed=0).randomizer, random.Random)
+    assert not isinstance(SG(r"[\w]", seed=0).randomizer, random.SystemRandom)
+
+
+def test_randomizer_missing_choices_rejected():
+    class NoChoices:
+        randint = choice = shuffle = staticmethod(lambda *a: None)
+
+    with pytest.raises(TypeError):
+        SG(r"[\w]", randomizer=NoChoices())
+
+
+@pytest.mark.parametrize("template", [r"[a]{5:2}", r"[a]{3-1}"])
+def test_reversed_quantifier_is_syntax_error(template):
+    with pytest.raises(SG.SyntaxError):
+        SG(template)
+
+
+@pytest.mark.parametrize("template", [r"[a]{²}", r"[a]{1:٣}", r"[a]{½}"])
+def test_non_ascii_digit_quantifier_is_syntax_error(template):
+    with pytest.raises(SG.SyntaxError):
+        SG(template)
+
+
+def test_character_range_too_large_is_syntax_error():
+    with pytest.raises(SG.SyntaxError):
+        SG("[\u0000-￿]")
+
+
+def test_reversed_character_range_equals_forward():
+    assert SG(r"[z-a]").seq.seq[0].chars == SG(r"[a-z]").seq.seq[0].chars == string.ascii_lowercase
+
+
+def test_trailing_backslash_is_dropped():
+    assert SG("abc\\").render() == "abc"
+
+
+def test_unterminated_class_renders_zero_or_one_char():
+    """Long-standing lenient behaviour; locked in so a change is deliberate."""
+    results = set(SG(r"[ab", seed=3).render_list(200))
+    assert results == {"", "a", "b"}
+
+
+@pytest.mark.parametrize("template", [r"(abc", r"abc)", r"a{b", r"a}b", r"a$b", r"[a(b]", r"${", r"${a"])
+def test_more_syntax_errors(template):
+    with pytest.raises(SG.SyntaxError):
+        SG(template)
+
+
+def test_source_str_and_repr():
+    node = SG(r"${names}").seq.seq[0]
+    assert str(node) == "${names}"
+    assert repr(node) == "Source: names"
+
+
+@pytest.mark.parametrize(
+    "value, allowed",
+    [
+        (["a", "b"], {"a", "b"}),
+        (("a", "b"), {"a", "b"}),
+        ({"a", "b"}, {"a", "b"}),
+        (frozenset({"a", "b"}), {"a", "b"}),
+        ({1, "x"}, {"1", "x"}),  # unsortable set still works
+        (lambda: "called", {"called"}),
+        (42, {"42"}),
+    ],
+)
+def test_source_value_types(value, allowed):
+    assert SG(r"${v}").render(v=value) in allowed
+
+
+def test_source_iterators_advance():
+    sg = SG(r"${v}")
+    for it in (iter(["a", "b"]), (x for x in ["a", "b"]), itertools.cycle(["a", "b"])):
+        assert [sg.render(v=it), sg.render(v=it)] == ["a", "b"]
+
+
+def test_source_set_is_seed_deterministic():
+    values = {"alpha", "beta", "gamma", "delta"}
+    a = [SG(r"${v}", seed=9).render(v=values) for _ in range(5)]
+    b = [SG(r"${v}", seed=9).render(v=values) for _ in range(5)]
+    assert a == b
+
+
+def test_missing_source_renders_empty():
+    """Current behaviour: an unknown source name renders as ''. Locked in."""
+    assert SG(r"a${missing}b").render() == "ab"
+
+
+def test_dump_prints_tree_and_handles_uncountable(capsys):
+    assert SG(r"x${v}").dump(v=["y"]) == "xy"
+    out = capsys.readouterr().out
+    assert "$v" in out
+    assert "Potential outcome count: n/a" in out
+
+
+def test_dump_with_cnt_returns_list(capsys):
+    result = SG(r"[ab]{2}").dump(cnt=3)
+    assert len(result) == 3
+    assert "Potential outcome count: 4" in capsys.readouterr().out
+
+
+def test_node_reprs():
+    sg = SG(r"a[b]{2}(c|d)(e&f)")
+    lit, cls, (alt,), (perm,) = (n if not isinstance(n, SG.Sequence) else n.seq for n in sg.seq.seq)
+    assert (str(lit), repr(lit)) == ("a", "Literal: a")
+    assert "start=-1, cnt=2, chars=b" in str(cls)
+    assert (str(alt), repr(alt)) == ("OR", "SequenceOR")
+    assert (str(perm), repr(perm)) == ("AND", "SequenceAND")
+    assert repr(sg) == "StringGenerator, a[b]{2}(c|d)(e&f), SystemRandom"
+
+
+def test_render_list_unique_returns_distinct_in_order():
+    result = SG(r"[\d]{3}", seed=4).render_list(500, unique=True)
+    assert len(result) == len(set(result)) == 500
+
+
+def test_uaf_bounds_attempts():
+    # 10 possible outputs: 10 unique are reachable with a generous factor...
+    assert len(SG(r"[\d]", uaf=1000, seed=1).render_list(10, unique=True)) == 10
+    # ...but 11 never are
+    with pytest.raises(SG.UniquenessError):
+        SG(r"[\d]", uaf=1000).render_list(11, unique=True)
+
+
+# ----- BufferedSecureRandom --------------------------------------------------
+
+
+def test_buffered_random_primitives():
+    rng = BufferedSecureRandom(bufsize=32)
+    assert all(0.0 <= rng.random() < 1.0 for _ in range(1000))
+    assert all(0 <= rng.getrandbits(5) < 32 for _ in range(1000))
+    assert rng.getrandbits(1000).bit_length() <= 1000
+    with pytest.raises(ValueError):
+        rng.getrandbits(0)
+    with pytest.raises(NotImplementedError):
+        rng.getstate()
+    with pytest.raises(NotImplementedError):
+        rng.setstate(None)
+    rng.seed(1)  # no-op, must not raise
+
+
+def test_buffered_choices_fallbacks():
+    rng = BufferedSecureRandom()
+    assert rng.choices("ab", weights=[0, 1], k=20) == ["b"] * 20
+    assert rng.choices("ab", cum_weights=[1, 1], k=5) == ["a"] * 5
+    assert len(rng.choices(range(1000), k=50)) == 50
+    with pytest.raises(IndexError):
+        rng.choices("", k=1)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires os.fork")
+def test_buffered_random_fork_does_not_share_buffer():
+    """A forked child must not replay the parent's buffered entropy."""
+    rng = BufferedSecureRandom()
+    rng.random()  # fill the buffer before forking
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:  # child
+        try:
+            os.write(write_fd, rng._take(32))
+        finally:
+            os._exit(0)
+    os.close(write_fd)
+    os.waitpid(pid, 0)
+    child_bytes = os.read(read_fd, 32)
+    os.close(read_fd)
+    assert len(child_bytes) == 32
+    assert child_bytes != rng._take(32)
+
+
+def test_buffered_random_instances_are_not_leaked():
+    """The fork registry holds instances weakly, so they are still collected."""
+    rng = BufferedSecureRandom(bufsize=16)
+    ref = weakref.ref(rng)
+    assert rng in strgen._buffered_instances
+    del rng
+    gc.collect()
+    assert ref() is None
 
 
 if __name__ == "__main__":
