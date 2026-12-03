@@ -6,11 +6,13 @@ Install from PyPI:
 pip install StringGenerator
 ```
 
-StringGenerator requires Python 3.7 or later. There are no dependencies beyond
+StringGenerator requires Python 3.10 or later. There are no dependencies beyond
 the Python standard library.
 
-Support for Python 2 was dropped in version 0.4.0. If you still need Python 2.7,
-use version 0.3.4.
+Older Python versions need an older release:
+
+- Python 3.7 to 3.9: version 0.5.1 (`pip install "StringGenerator==0.5.1"`)
+- Python 2.7: version 0.3.4
 
 ## Development
 

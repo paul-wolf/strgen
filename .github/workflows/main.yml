@@ -10,8 +10,7 @@ jobs:
       # Report every version's result; one failure should not cancel the rest.
       fail-fast: false
       matrix:
-        # setup-python has no builds of 3.7-3.9 for current runners. The package
-        # still declares 3.7+, so keep avoiding newer stdlib features.
+        # Every Python version the package supports (python_requires >= 3.10).
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
     steps:

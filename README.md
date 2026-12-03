@@ -50,8 +50,9 @@ secure_tokens = SG(r"[\w\p]{32}").render_set(50000)
 pip install StringGenerator
 ```
 
-StringGenerator requires Python 3.7 or later and has no dependencies beyond the
-standard library. Use version 0.3.4 if you still need Python 2.7.
+StringGenerator requires Python 3.10 or later and has no dependencies beyond the
+standard library. For Python 3.7 to 3.9 use version 0.5.1, and for Python 2.7
+use version 0.3.4.
 
 ## Why not just `random.choice`?
 

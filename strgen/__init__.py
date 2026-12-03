@@ -89,7 +89,7 @@ def _shuffle_feasible(x, sigs, lo, hi):
 
     T = {} in (b) says a group no operand accepts must supply nothing.
     """
-    if any(xi and not s for xi, s in zip(x, sigs)):
+    if any(xi and not s for xi, s in zip(x, sigs, strict=True)):
         return False
     if not sum(lo) <= sum(x) <= sum(hi):
         return False
@@ -97,8 +97,8 @@ def _shuffle_feasible(x, sigs, lo, hi):
     for r in range(1, k + 1):
         for subset in itertools.combinations(range(k), r):
             T = frozenset(subset)
-            reach = sum(xi for xi, s in zip(x, sigs) if s & T)
-            only = sum(xi for xi, s in zip(x, sigs) if s <= T)
+            reach = sum(xi for xi, s in zip(x, sigs, strict=True) if s & T)
+            only = sum(xi for xi, s in zip(x, sigs, strict=True) if s <= T)
             if sum(lo[j] for j in T) > reach or only > sum(hi[j] for j in T):
                 return False
     return True
@@ -219,13 +219,15 @@ def _count_shuffle(options):
         hi = [hi for _, _, hi in rest]
         for length in range(min_len, max_len + 1):
             for x in _bounded_compositions(length, bounds):
-                if x not in feasible and _shuffle_feasible([xi - t for xi, t in zip(x, taken)], rest_sigs, lo, hi):
+                if x not in feasible and _shuffle_feasible(
+                    [xi - t for xi, t in zip(x, taken, strict=True)], rest_sigs, lo, hi
+                ):
                     feasible.add(x)
 
     total = 0
     for x in feasible:
         term = factorial(sum(x))
-        for xi, size in zip(x, sizes):
+        for xi, size in zip(x, sizes, strict=True):
             term = term // factorial(xi) * size**xi
         total += term
     return total

@@ -46,9 +46,10 @@ render_set()'s new stall detection.
 Tests: add model-based Hypothesis tests that generate random templates with an
 independent model of their valid outputs and count, and fuzz the parser.
 
-CI: test Python 3.10-3.14 with current GitHub Actions. Python 3.7-3.9 remain
-supported (python_requires >= 3.7) but are no longer tested in CI, because
-setup-python has no builds of them for current runners.
+Python 3.10 or later is now required (python_requires >= 3.10). Python 3.7-3.9
+are end of life, and setup-python has no builds of them for current runners, so
+they could no longer be tested. Use 0.5.1 on Python 3.7-3.9. CI tests Python
+3.10-3.14 with current GitHub Actions.
 
 Changes 0.5.1
 ------------------------------------

@@ -854,13 +854,13 @@ def test_shuffle_count_matches_brute_force(operands):
 def feasible_by_assignment(x, sigs, lo, hi) -> bool:
     """Try every way of handing group i's x[i] characters to the operands in sigs[i]."""
     per_group = []
-    for xi, s in zip(x, sigs):
+    for xi, s in zip(x, sigs, strict=True):
         targets = sorted(s)
         ways = [split for split in itertools.product(range(xi + 1), repeat=len(targets)) if sum(split) == xi]
-        per_group.append([dict(zip(targets, split)) for split in ways])
+        per_group.append([dict(zip(targets, split, strict=True)) for split in ways])
     for choice in itertools.product(*per_group):
         got = [sum(share.get(j, 0) for share in choice) for j in range(len(lo))]
-        if all(a <= g <= b for a, g, b in zip(lo, got, hi)):
+        if all(a <= g <= b for a, g, b in zip(lo, got, hi, strict=True)):
             return True
     return False
 

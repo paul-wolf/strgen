@@ -15,9 +15,9 @@
 - Build documentation locally with `make -C docs html`; inspect `_build/html/index.html` before publishing.
 
 ## Coding Style & Naming Conventions
-- Follow the Ruff profile in `pyproject.toml`: Python 3.7+ syntax, 4-space indents, and 120-character lines; run `ruff format` and `ruff check` before committing.
+- Follow the Ruff profile in `pyproject.toml`: Python 3.10+ syntax, 4-space indents, and 120-character lines; run `ruff format` and `ruff check` before committing.
 - Keep constant-like strings upper snake case (`SPECIAL_CHARACTERS`), and prefer descriptive helper names over abbreviations.
-- Type hints are welcome; stick to stdlib features available on 3.7–3.12 to match the test matrix.
+- Type hints are welcome; stick to stdlib features available on 3.10–3.14 to match the test matrix.
 - Represent template snippets and user-facing examples as raw strings to preserve escaping.
 
 ## Testing Guidelines
@@ -29,5 +29,5 @@
 ## Commit & Pull Request Guidelines
 - Match the git history with short, imperative titles (`Fix OR bias`, `Use pre-3.8 permutation calc`); add detail in the body if behavior changes.
 - Each PR should note linked issues, include testing evidence, and flag docs updates or release-note entries in `CHANGES.txt` when relevant.
-- CI enforces `ruff` and `pytest` across Python 3.7–3.12; run both locally and attach any notable output to the PR description.
+- CI enforces `ruff` and `pytest` across Python 3.10–3.14; run both locally and attach any notable output to the PR description.
 - Rebase against `main` before requesting review and keep release metadata separate from feature commits so maintainers can version cleanly.
