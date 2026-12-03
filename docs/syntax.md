@@ -82,3 +82,51 @@ shuffle all five characters.
 
 When in doubt, use parentheses to make the grouping explicit, for example
 `(1|2|3)[abc]` or `((ab[xy])|cd)`.
+
+### A nested example
+
+The grouping rule matters most in templates with several levels of choices,
+where the options at one level depend on what was chosen at the level above.
+Take hostnames built from an environment, a region and zone, and a role. Written
+the way you would write a regular expression, the template looks like this:
+
+```pycon
+>>> t = (
+...     r"(prod|stage)-(eu-(west-(1|2|3)|central-1)|us-(east-(1|2)|west-2)"
+...     r"|ap-(south-1|northeast-(1|2)))-(web|api|db-(primary|replica-[1-3]))[0-9]{2}"
+... )
+>>> SG(t).render_list(4)
+['stage-eu-us-east-1northeast-1-db-replica-249', 'prod-eu-west-central-1ap-south-12-apiprimary150', 'stage-eu-us-east-west-2south-12-db-replica-174', 'stage-eu-west-central-1east-west-2south-11-apiprimary248']
+>>> SG(t).count()
+288000
+```
+
+Each `|` has taken one element on each side:
+
+- In `west-(1|2|3)|central-1` the operands are the group `(1|2|3)` and the
+  literal `central-1`. The literal `west-` is outside the choice and always
+  appears, hence `west-central-1`.
+- In `eu-(...)|us-(...)|ap-(...)` the operands are the group after `eu-` and
+  the literal `us-`, then the group after `us-` and the literal `ap-`. The
+  literal `eu-` and the group after `ap-` always appear.
+- `web|api|db-` is a choice of three literals, and the group
+  `(primary|replica-[1-3])` that follows it always appears, hence `apiprimary`.
+
+To get the intended result, put every alternative that is more than one element
+in its own parentheses. That is two levels of parentheses for each level of
+choice: one around each alternative and one around the alternation:
+
+```pycon
+>>> t = (
+...     r"(prod|stage)-((eu-((west-(1|2|3))|(central-1)))|(us-((east-(1|2))|(west-2)))"
+...     r"|(ap-((south-1)|(northeast-(1|2)))))-((web)|(api)|(db-((primary)|(replica-[1-3]))))[0-9]{2}"
+... )
+>>> SG(t).render_list(4)
+['stage-us-west-2-web92', 'prod-us-west-2-api42', 'prod-ap-south-1-db-primary98', 'prod-eu-central-1-web01']
+>>> SG(t).count()
+12000
+```
+
+That is 2 environments × 10 zones × 6 roles × 100 suffixes. `count()` is a
+quick way to check a template like this: a total larger than you expect usually
+means an alternative is missing its parentheses.

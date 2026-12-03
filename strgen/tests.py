@@ -913,6 +913,54 @@ def test_shuffle_count_large_alphabet_is_fast():
     assert time.perf_counter() - start < 1
 
 
+# Deeply nested alternation: a tree of dependent choices (environment, region,
+# zone, role). See "A nested example" in docs/syntax.md.
+VALID_HOSTNAME = re.compile(
+    r"(prod|stage)-(eu-(west-[123]|central-1)|us-(east-[12]|west-2)|ap-(south-1|northeast-[12]))"
+    r"-(web|api|db-(primary|replica-[1-3]))[0-9]{2}"
+)
+HOSTNAME_GROUPED = (
+    r"(prod|stage)-((eu-((west-(1|2|3))|(central-1)))|(us-((east-(1|2))|(west-2)))"
+    r"|(ap-((south-1)|(northeast-(1|2)))))-((web)|(api)|(db-((primary)|(replica-[1-3]))))[0-9]{2}"
+)
+HOSTNAME_UNGROUPED = (
+    r"(prod|stage)-(eu-(west-(1|2|3)|central-1)|us-(east-(1|2)|west-2)|ap-(south-1|northeast-(1|2)))"
+    r"-(web|api|db-(primary|replica-[1-3]))[0-9]{2}"
+)
+
+
+def test_nested_alternation_fully_grouped():
+    """With every multi-element alternative in its own group, only valid hostnames come out.
+
+    This holds whatever '|' binds to, because the grouping is explicit.
+    """
+    sg = SG(HOSTNAME_GROUPED, seed=1)
+    # 2 environments x 10 zones x 6 roles x 100 suffixes
+    assert sg.count() == 12000
+    renders = sg.render_list(3000)
+    assert all(VALID_HOSTNAME.fullmatch(s) for s in renders), [s for s in renders if not VALID_HOSTNAME.fullmatch(s)]
+    # drop the environment and the numeric suffix; every zone/role pair is reachable
+    zones_and_roles = {s.split("-", 1)[1][:-2] for s in renders}
+    assert len(zones_and_roles) == 10 * 6
+
+
+def test_nested_alternation_ungrouped_binds_single_elements():
+    """Pin the current meaning of '|': it takes one element on each side.
+
+    In 'west-(1|2|3)|central-1' the choice is between the group '(1|2|3)' and the
+    literal 'central-1'; 'west-' is always produced. Likewise 'web|api|db-' is a
+    three-way choice of literals and the following group is always produced. So the
+    regex-style template over-generates. If the meaning of '|' changes, change
+    this test and the "How operators group" section of docs/syntax.md together.
+    """
+    sg = SG(HOSTNAME_UNGROUPED, seed=1)
+    assert sg.count() == 288000
+    renders = sg.render_list(200)
+    assert not all(VALID_HOSTNAME.fullmatch(s) for s in renders)
+    assert any("west-central-1" in s for s in renders)
+    assert any(re.search(r"-(web|api)(primary|replica)", s) for s in renders)
+
+
 def test_shuffle_count_over_budget_raises(capsys):
     template = r"[ab]{0:9}&[bc]{0:9}&[cd]{0:9}&[de]{0:9}"
     with pytest.raises(NotImplementedError, match="SHUFFLE_COUNT_BUDGET"):
