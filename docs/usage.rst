@@ -366,6 +366,20 @@ probability of a character from that set occuring in the result string:
 This will provide a string that is three times more likely to contain a
 digit than the previous example.
 
+Overlapping character set codes weight the result in the same way, even when
+you did not mean them to. Every code and range is added to the class in full,
+so a character that belongs to two of them appears twice:
+
+::
+
+   [\l\u]
+
+Here ``\l`` already contains the uppercase letters, so ``\u`` adds a second
+copy of each. Every uppercase letter is twice as likely as any lowercase letter,
+and two thirds of the output is uppercase rather than half. Ranges overlap the
+same way: ``[a-z\c]`` holds two copies of each lowercase letter. ``count()``
+reflects this weighting too (see :doc:`count`).
+
 Uniqueness
 ----------
 
