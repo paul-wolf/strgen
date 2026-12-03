@@ -19,8 +19,16 @@ be raised:
     UniquenessError: couldn't satisfy uniqueness
 
 In contrast, `render_set()` returns a `set` so it does not need a `unique=True`
-parameter. It is optimised to be fast and therefore does not support either a
-progress callback nor will it check if the request is feasible. 
+parameter. It is optimised to be fast and therefore does not support a
+progress callback, and it does not check up front whether the request is
+feasible. Instead, if many draws in a row (``unique_attempts_factor`` times the
+larger of ``count`` and 1000) produce nothing new, it gives up and raises
+``UniquenessError`` rather than looping forever:
+
+::
+
+    SG("[123]{2}").render_set(100)  # only 9 distinct strings exist
+    UniquenessError: couldn't satisfy uniqueness: ...
 
 But it's much faster than `render_list(count, unique=True)`
 
