@@ -1,38 +1,51 @@
+# Sphinx configuration for the StringGenerator documentation.
+# Pages are written in Markdown (MyST); see https://myst-parser.readthedocs.io
+
 import datetime
 import os
 import sys
 
-import sphinx_rtd_theme
+# Make the package importable for autodoc and for reading the version.
+sys.path.insert(0, os.path.abspath(".."))
 
-extensions = [
-    "sphinx_rtd_theme",
-]
-
+import strgen  # noqa: E402
 
 # -- Project information -----------------------------------------------------
 
 project = "StringGenerator"
-copyright = "2013-2026, Paul Wolf"
 author = "Paul Wolf"
+copyright = f"2013-{datetime.date.today().year}, {author}"
+release = strgen.__version__
+version = ".".join(release.split(".")[:2])
 
-release = "0.5.1"
+# -- General configuration ---------------------------------------------------
+
+extensions = [
+    "myst_parser",
+    "sphinx.ext.autodoc",
+    "sphinx.ext.napoleon",
+    "sphinx_rtd_theme",
+]
+
+source_suffix = {".md": "markdown"}
+
+# Generate anchors for headings down to ### so pages can link to sections,
+# e.g. [limitations](count.md#limitations).
+myst_heading_anchors = 3
+
+autodoc_member_order = "bysource"
+napoleon_google_docstring = True
+napoleon_numpy_docstring = False
 
 templates_path = ["_templates"]
+exclude_patterns = [".venv", "_build", "Thumbs.db", ".DS_Store"]
 
-exclude_patterns = ["*.md", ".venv", "_build", "Thumbs.db", ".DS_Store"]
+# -- HTML output -------------------------------------------------------------
 
 html_theme = "sphinx_rtd_theme"
-
 html_static_path = ["_static"]
-
 html_theme_options = {
-    "analytics_anonymize_ip": False,
-    #  "logo_only": False,
     "prev_next_buttons_location": "bottom",
-    "style_external_links": False,
-    "vcs_pageview_mode": "",
-    #  "style_nav_header_background": "white",
-    # Toc options
     "collapse_navigation": True,
     "sticky_navigation": True,
     "navigation_depth": 4,
