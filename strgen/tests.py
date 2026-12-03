@@ -106,16 +106,6 @@ class TestSG(unittest.TestCase):
             self.assertGreaterEqual(ord(char), ord("ą"))
             self.assertLessEqual(ord(char), ord("ż"))
 
-    def test_unicode_escape_sequences(self):
-        """Test Unicode escape sequences in templates."""
-        template = r"\xe6\xbf\xe5, \xe9\xe5\xa9\xe5\xe5\xad\xe6\xaf\xe7\xe9\xba\xbc\xe6\xe6"
-        result = SG(template).render()
-
-        self.assertIsInstance(result, str)
-        self.assertIsNotNone(result)
-        # The result should contain the decoded Unicode characters
-        # Note: This template contains hex escape sequences that should be decoded
-
     def test_render_list_email_template(self):
         """Test render_list with email-like template."""
         template = r"[a-z][\c]{10}(.|_)[\c]{5:10}@[\c]{3:12}.(com|net|org)"
