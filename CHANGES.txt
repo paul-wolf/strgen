@@ -5,6 +5,12 @@ forked child previously inherited the parent's entropy buffer, so parent and
 child (e.g. multiprocessing workers) drew identical bytes. The buffer is now
 discarded in the child, and buffer access is locked for thread safety.
 
+count() is now exact for the shuffle operator '&' over operands that vary
+(e.g. ``SG("[ab]&[bc]").count() == 7``) instead of raising NotImplementedError.
+It counts distinct strings, so a class inside '&' is taken as a set and '|'
+inside '&' counts a string once. Past strgen.SHUFFLE_COUNT_BUDGET it still
+raises NotImplementedError.
+
 Behaviour changes (hence a minor rather than a patch release):
 
 - A randomizer missing randint/choice/choices/shuffle now raises TypeError at

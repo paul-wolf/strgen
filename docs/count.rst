@@ -60,9 +60,9 @@ If we try to get 244 unique results, there will be an error:
     UniquenessError: couldn't satisfy uniqueness
 
 It does not mathematically calculate and then raise an error. It tries to
-produce the results and gives up after trying a certain number of times. You
-don't want to use ``render_set()`` here because it doesn't check if the result
-is not possible. It will never return. 
+produce the results and gives up after trying a certain number of times.
+``render_set()`` does not check up front either: it raises only after many
+draws in a row produce nothing new (see :doc:`render_set`).
 
 One important thing to remember is each specified character is counted,
 even if it repeats another character in the sequence:
@@ -78,7 +78,8 @@ Limitations
 ``count()`` returns the size of the *generation sample space*: the number of
 ways the template can be filled in. This equals the number of distinct strings
 only when the assumptions below hold. Where they do not, ``count()`` overcounts
-the distinct results (or, for the shuffle operator, raises).
+the distinct results. The shuffle operator is the exception: it is counted as
+distinct strings (see below).
 
 Duplicate characters in a class
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -107,28 +108,71 @@ string. Overlapping branches overcount:
     In [2]: SG(r"[ab]|[ab]").count()
     Out[2]: 4           # 2 + 2, but only 2 distinct results
 
+Variable-length parts in a sequence
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A sequence multiplies the counts of its parts. When parts can vary in length,
+two different fillings can join into the same string, and that string is
+counted twice:
+
+.. code:: python
+
+    In [3]: SG(r"[a]{0:1}[a]{0:1}").count()
+    Out[3]: 4           # "", "a" (two ways), "aa": only 3 distinct results
+
 The shuffle operator
 ~~~~~~~~~~~~~~~~~~~~~~
 
 The shuffle operator (``&``) permutes together the characters produced by all of
-its operands. ``count()`` can answer this only when every operand is *fixed* --
-it has exactly one possible value -- because then the characters being shuffled
-are known:
+its operands. ``count()`` gives the number of *distinct* strings it can produce.
+When every operand is fixed -- it has exactly one possible value -- this is the
+number of arrangements of a known set of characters:
 
 .. code:: python
 
-    In [3]: SG(r"1&abc").count()
-    Out[3]: 24         # distinct arrangements of "1abc" = 4!
+    In [4]: SG(r"1&abc").count()
+    Out[4]: 24         # distinct arrangements of "1abc" = 4!
 
-If any operand can vary, the characters being shuffled change with each random
-draw, so there is no single count. In that case ``count()`` raises
-``NotImplementedError`` rather than return a draw-dependent number:
+Operands that vary are counted exactly too. A string counts if its characters
+can be shared out among the operands, each operand getting a length it allows
+and only characters from its own class:
 
 .. code:: python
 
-    In [4]: SG(r"[\d]{2}&[\d]{1}").count()
+    In [5]: SG(r"[ab]&[bc]").count()
+    Out[5]: 7          # ab ba ac ca bb bc cb
+
+    In [6]: SG(r"[ab]&[ab]").count()
+    Out[6]: 4          # aa ab ba bb
+
+    In [7]: SG(r"[\w\p]{10}&[\p]{2}").count()
+    Out[7]: 452712008749262032601088
+
+Because a ``&`` counts distinct strings, none of the assumptions above apply
+inside it. Each class is taken as a *set* of characters, a string counts once
+however many ways the operands could produce it, and ``|`` inside a ``&``
+counts a string once if any choice of branches can produce it. For a class
+with repeats this differs from the generation space used elsewhere:
+
+.. code:: python
+
+    In [8]: SG(r"[aab]").count()
+    Out[8]: 3          # generation space: three ways to fill the class
+
+    In [9]: SG(r"[aab]&c").count()
+    Out[9]: 4          # distinct strings: ac ca bc cb
+
+Counting a ``&`` whose operands vary takes work that grows quickly with the
+number of overlapping operands and the width of their length ranges. Past a
+fixed budget (``strgen.SHUFFLE_COUNT_BUDGET``) ``count()`` raises
+``NotImplementedError`` rather than run for minutes, and ``dump()`` shows the
+count as ``n/a``:
+
+.. code:: python
+
+    In [10]: SG(r"[ab]{0:9}&[bc]{0:9}&[cd]{0:9}&[de]{0:9}").count()
     ---------------------------------------------------------------------------
-    NotImplementedError: count() is undefined for '&' over operands that are not fixed; ...
+    NotImplementedError: count() for this '&' would take 5690800 steps ...
 
 Source variables
 ~~~~~~~~~~~~~~~~~~

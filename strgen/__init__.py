@@ -32,6 +32,7 @@
 
 
 import collections.abc
+import itertools
 import os
 import random
 import string
@@ -64,6 +65,170 @@ def permutation_count(s):
     for i in Counter(s).values():
         c *= factorial(i)
     return factorial(len(s)) // c
+
+
+# Caps the work count() may do for one '&' over operands that can vary: the
+# number of splits it evaluates (ways to share a total length among character
+# groups), each weighted by the operand subsets its feasibility check
+# examines, summed over the '|' branch choices. Over budget, count() raises
+# NotImplementedError instead of running for minutes.
+SHUFFLE_COUNT_BUDGET = 200_000
+
+
+def _shuffle_feasible(x, sigs, lo, hi):
+    """Can group counts x be shared out among operands within their bounds?
+
+    Group i supplies exactly x[i] characters and may give them only to the
+    operands in sigs[i] (a set of operand indices); operand j must receive
+    between lo[j] and hi[j] characters. This is a flow problem with lower
+    bounds, and by Hoffman's circulation theorem it is feasible exactly when,
+    for every set T of operands:
+
+    (a) the supply that can reach T covers T's minimums, and
+    (b) the supply that can reach only T fits within T's maximums.
+
+    T = {} in (b) says a group no operand accepts must supply nothing.
+    """
+    if any(xi and not s for xi, s in zip(x, sigs)):
+        return False
+    if not sum(lo) <= sum(x) <= sum(hi):
+        return False
+    k = len(lo)
+    for r in range(1, k + 1):
+        for subset in itertools.combinations(range(k), r):
+            T = frozenset(subset)
+            reach = sum(xi for xi, s in zip(x, sigs) if s & T)
+            only = sum(xi for xi, s in zip(x, sigs) if s <= T)
+            if sum(lo[j] for j in T) > reach or only > sum(hi[j] for j in T):
+                return False
+    return True
+
+
+def _bounded_compositions(total, bounds):
+    """Yield every tuple x with sum(x) == total and lo <= x[i] <= hi for (lo, hi) = bounds[i]."""
+    min_rest = [0] * (len(bounds) + 1)
+    max_rest = [0] * (len(bounds) + 1)
+    for i in reversed(range(len(bounds))):
+        min_rest[i] = min_rest[i + 1] + bounds[i][0]
+        max_rest[i] = max_rest[i + 1] + bounds[i][1]
+    x = []
+
+    def extend(i, remaining):
+        if i == len(bounds):
+            yield tuple(x)
+            return
+        lo, hi = bounds[i]
+        for v in range(max(lo, remaining - max_rest[i + 1]), min(hi, remaining - min_rest[i + 1]) + 1):
+            x.append(v)
+            yield from extend(i + 1, remaining - v)
+            x.pop()
+
+    if min_rest[0] <= total <= max_rest[0]:
+        yield from extend(0, total)
+
+
+def _count_bounded_compositions(bounds, lo_total, hi_total):
+    """How many tuples _bounded_compositions yields over totals lo_total..hi_total."""
+    ways = [1]  # ways[t]: tuples so far that sum to t
+    for lo, hi in bounds:
+        prefix = [0]  # itertools.accumulate(initial=) needs Python 3.8
+        for w in ways:
+            prefix.append(prefix[-1] + w)
+        top = len(ways) - 1
+        ways = [prefix[min(t - lo, top) + 1] - prefix[max(t - hi, 0)] if t >= lo else 0 for t in range(top + hi + 1)]
+    return sum(ways[lo_total : hi_total + 1])
+
+
+def _count_shuffle(options):
+    """Count the distinct strings that '&' can produce.
+
+    options lists the ways the '&' can be filled in: one list per choice of
+    '|' branches, each a list of (chars, lo, hi) entries meaning "lo to hi
+    characters drawn from chars". The output is every arrangement of the
+    characters drawn, so a string can be produced exactly when its characters
+    can be shared out among the entries of some option.
+
+    Characters that belong to the same entries are interchangeable, so the
+    alphabet is grouped by membership and the count is a sum, over the ways
+    to split each length L among the groups, of the strings with that split:
+    L! / prod(x_i!) * prod(size_i ** x_i), for the splits that pass
+    _shuffle_feasible for some option.
+    """
+    # Canonical options: entries with the same characters merge, since two
+    # operands drawing from one set take any total between their summed bounds.
+    canonical = set()
+    for entries in options:
+        merged = {}
+        for chars, lo, hi in entries:
+            key = "".join(sorted(set(chars)))
+            if key:
+                old_lo, old_hi = merged.get(key, (0, 0))
+                merged[key] = (old_lo + lo, old_hi + hi)
+            elif lo:
+                break  # an entry that needs characters from an empty set
+        else:
+            canonical.add(tuple(sorted((key, lo, hi) for key, (lo, hi) in merged.items())))
+    if not canonical:
+        return 0
+
+    charsets = sorted({key for entries in canonical for key, _, _ in entries})
+    index = {key: i for i, key in enumerate(charsets)}
+    options = [[(index[key], lo, hi) for key, lo, hi in entries] for entries in sorted(canonical)]
+    sig_sizes = Counter(frozenset(i for i, cs in enumerate(charsets) if ch in cs) for ch in set("".join(charsets)))
+    sigs = list(sig_sizes)
+    sizes = [sig_sizes[s] for s in sigs]
+    # A charset that is exactly one group (it holds the whole group and nothing
+    # else) can draw from nowhere else; a literal character is always one.
+    owner = {i: g for g, s in enumerate(sigs) for i in s if len(charsets[i]) == sizes[g]}
+
+    # Per option, each group's count lies between what the entries it owns
+    # must take and what all entries that accept it can take. A fixed entry
+    # with an owner takes a known number of that group's characters, so it is
+    # subtracted and the Hall checks run on the rest.
+    plans = []
+    for entries in options:
+        bounds = [
+            (sum(lo for i, lo, _ in entries if owner.get(i) == g), sum(hi for i, _, hi in entries if i in s))
+            for g, s in enumerate(sigs)
+        ]
+        taken = [0] * len(sigs)
+        rest = []
+        for i, lo, hi in entries:
+            if lo == hi and i in owner:
+                taken[owner[i]] += lo
+            else:
+                rest.append((i, lo, hi))
+        position = {i: j for j, (i, _, _) in enumerate(rest)}
+        rest_sigs = [frozenset(position[i] for i in s if i in position) for s in sigs]
+        lengths = (sum(lo for _, lo, _ in entries), sum(hi for _, _, hi in entries))
+        splits = _count_bounded_compositions(bounds, *lengths)
+        plans.append((splits * 2 ** len(rest), bounds, lengths, taken, rest_sigs, rest))
+
+    work = sum(plan[0] for plan in plans)
+    if work > SHUFFLE_COUNT_BUDGET:
+        raise NotImplementedError(
+            f"count() for this '&' would take {work} steps, over the budget of "
+            f"{SHUFFLE_COUNT_BUDGET} set by strgen.SHUFFLE_COUNT_BUDGET"
+        )
+
+    # A string counts once if any option can produce it, so collect the
+    # feasible splits across options before adding up their strings.
+    feasible = set()
+    for _, bounds, (min_len, max_len), taken, rest_sigs, rest in plans:
+        lo = [lo for _, lo, _ in rest]
+        hi = [hi for _, _, hi in rest]
+        for length in range(min_len, max_len + 1):
+            for x in _bounded_compositions(length, bounds):
+                if x not in feasible and _shuffle_feasible([xi - t for xi, t in zip(x, taken)], rest_sigs, lo, hi):
+                    feasible.add(x)
+
+    total = 0
+    for x in feasible:
+        term = factorial(sum(x))
+        for xi, size in zip(x, sizes):
+            term = term // factorial(xi) * size**xi
+        total += term
+    return total
 
 
 def randomizer_factory(seed) -> random.Random:
@@ -294,6 +459,19 @@ class StringGenerator:
                 x *= i
             return x
 
+        def shuffle_options(self):
+            """The ways this node can fill a '&', as lists of (chars, lo, hi).
+
+            Inside a '&' order is lost, so a sequence contributes the entries of
+            all its parts: one list per combination of its parts' options.
+            """
+            options = [[]]
+            for node in self.seq:
+                options = [mine + theirs for mine in options for theirs in node.shuffle_options()]
+                if len(options) > SHUFFLE_COUNT_BUDGET:
+                    raise NotImplementedError("count() for this '&' has too many '|' branch combinations")
+            return options
+
         def dump(self, level=-1):
             print((StringGenerator.mytab * level) + f"{self.__class__.__name__}")
             for s in self.seq:
@@ -309,6 +487,10 @@ class StringGenerator:
 
         def count(self, randomizer, **kwargs):
             return sum([x.count(randomizer, **kwargs) for x in self.seq])
+
+        def shuffle_options(self):
+            """Any one branch's options: a string counts if some choice of branches can produce it."""
+            return [option for node in self.seq for option in node.shuffle_options()]
 
         def dump(self, level=-1):
             print((StringGenerator.mytab * level) + repr(self))
@@ -333,33 +515,23 @@ class StringGenerator:
             return "".join(char_list)
 
         def count(self, randomizer, **kwargs):
-            """Number of distinct outcomes of a permutation ('&') of the operands.
+            """Number of distinct strings a permutation ('&') of the operands produces.
 
             '&' shuffles together the characters produced by all operands. When
-            every operand is fixed -- it has exactly one possible value, i.e.
-            ``count() == 1`` -- the multiset of characters is known, and the
-            answer is just the number of distinct permutations of that multiset.
+            every operand is fixed the multiset of characters is known, and the
+            answer is the number of distinct permutations of that multiset.
 
-            When an operand can vary (e.g. a character set), the set of
-            characters being shuffled changes with each random draw, so there is
-            no single well-defined count. Rather than return a misleading,
-            draw-dependent number (the previous behaviour) we raise
-            NotImplementedError. See ``StringGenerator.count`` for the full set
-            of assumptions behind counting.
+            Otherwise operands are flattened into (chars, lo, hi) entries and
+            ``_count_shuffle`` counts every string whose characters can be
+            shared out among them. Classes are taken as sets, so this counts
+            distinct strings even for a class with repeats such as [aab]. See
+            ``StringGenerator.count`` for the assumptions behind counting.
             """
-            operand_counts = [node.count(randomizer, **kwargs) for node in self.seq]
-            if all(c == 1 for c in operand_counts):
+            options = self.shuffle_options()
+            if len(options) == 1 and all(lo == hi and (lo == 0 or len(set(c)) == 1) for c, lo, hi in options[0]):
                 # Every operand is fixed, so the multiset of characters is known.
-                # Render with a throwaway RNG: a fixed operand gives the same
-                # output whatever the RNG, and drawing from the caller's RNG here
-                # would shift a seeded generator's subsequent renders.
-                scratch = random.Random(0)
-                chars = "".join(node.render(scratch, **kwargs) for node in self.seq)
-                return permutation_count(chars)
-            raise NotImplementedError(
-                "count() is undefined for '&' over operands that are not fixed; "
-                "the result would depend on the random draw"
-            )
+                return permutation_count("".join(c[0] * lo for c, lo, _ in options[0] if lo))
+            return _count_shuffle(options)
 
         def dump(self, level=-1):
             print((StringGenerator.mytab * level) + repr(self))
@@ -383,6 +555,9 @@ class StringGenerator:
 
         def count(self, randomizer, **kwargs):
             return 1
+
+        def shuffle_options(self):
+            return [[(c, 1, 1) for c in self.literal]]
 
         def dump(self, level=0):
             print((StringGenerator.mytab * level) + repr(self))
@@ -420,6 +595,10 @@ class StringGenerator:
                 return len(self.chars) ** self.cnt
             # range
             return sum([len(self.chars) ** r for r in range(self.start, self.cnt + 1)])
+
+        def shuffle_options(self):
+            lo = self.cnt if self.start < 0 else self.start
+            return [[(self.chars, lo, self.cnt)]]
 
         def dump(self, level=0):
             print(StringGenerator.mytab * level + repr(self))
@@ -459,6 +638,9 @@ class StringGenerator:
             is.
 
             """
+            raise NotImplementedError("Cannot get count for source nodes")
+
+        def shuffle_options(self):
             raise NotImplementedError("Cannot get count for source nodes")
 
         def dump(self, level=0):
@@ -773,9 +955,24 @@ class StringGenerator:
           branch sizes, which equals the number of distinct results only if no
           two branches can produce the same string; overlapping branches
           overcount.
-        * **Permutation (``&``) is applied only to fixed operands.** For ``&``
-          over operands that can vary, the count depends on the random draw, so
-          ``count()`` raises NotImplementedError instead of guessing.
+        * **Variable-length parts of a sequence do not produce the same string
+          in more than one way.** The count multiplies the sizes of the parts,
+          so ``[a]{0:1}[a]{0:1}`` counts 4 (``""``, ``"a"`` twice, ``"aa"``)
+          although only 3 distinct strings exist.
+
+        The permutation operator (``&``) is the exception: its operands are
+        shuffled together, so it is counted directly as the number of
+        *distinct* strings it can produce. Inside a ``&`` none of the
+        assumptions above are needed: each class is taken as a set (``[aab]``
+        counts as ``[ab]``), a string counts once however many ways the
+        operands or ``|`` branches could produce it, and nested sequences and
+        ``&`` simply contribute their characters. This differs from the
+        generation space for a class with repeats: ``[aab]&c`` counts 4
+        (``ac``, ``ca``, ``bc``, ``cb``), where the generation space is 6 (3
+        ways to fill the class, times 2 orders).
+        Counting ``&`` over operands that can vary takes work that grows with
+        the number of operands and the length ranges; past
+        ``strgen.SHUFFLE_COUNT_BUDGET`` it raises NotImplementedError.
 
         ``count()`` also raises NotImplementedError if the template contains a
         ``${...}`` source, since a source may be an arbitrary callable or list
@@ -794,7 +991,7 @@ class StringGenerator:
         try:
             outcome_count = self.count(**kwargs)
         except NotImplementedError:
-            # sources and '&' over varying operands have no well-defined count
+            # sources have no well-defined count, and a large '&' is over budget
             outcome_count = "n/a"
         print(f"Potential outcome count: {outcome_count}")
         print("Example result:")

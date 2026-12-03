@@ -5,8 +5,10 @@ import os
 import random
 import re
 import collections
+import math
 import statistics
 import string
+import time
 import weakref
 
 from hypothesis import assume, given
@@ -412,7 +414,7 @@ class TestSG(unittest.TestCase):
         )
 
     def test_count_and_operator(self):
-        """count() over '&' is deterministic and only defined for fixed operands."""
+        """count() over '&' is deterministic and counts distinct strings."""
         # Fixed (literal) operands: distinct permutations of "1abc" = 4! = 24.
         sg = SG(r"1&abc")
         assert sg.count() == 24
@@ -422,10 +424,11 @@ class TestSG(unittest.TestCase):
         # counted that single sample, so the value varied with the random draw.
         assert len({SG(r"1&abc").count() for _ in range(20)}) == 1
 
-        # Operands that can vary have no single well-defined count: raise rather
-        # than return a draw-dependent number.
-        with self.assertRaises(NotImplementedError):
-            SG(r"[\d]{2}&[\d]{1}").count()
+        # Operands that can vary are counted as distinct strings: here every
+        # 3-digit string.
+        sg = SG(r"[\d]{2}&[\d]{1}")
+        assert sg.count() == 1000
+        assert sg.count() == len(sg.render_set(1000))
 
     def test_probabilistic_or(self):
         d = SG("0|1|2|3|4|5|6|7|8|9").render_list(10000)
@@ -525,8 +528,13 @@ class TestParserRegressions(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 MAX_OUTPUTS = 500  # list the output set exhaustively only up to this size
+MAX_BAGS = 2000  # track the character multisets only up to this many
 
-Model = collections.namedtuple("Model", "template regex outputs gen_count min_len max_len")
+# gen_count: what count() should return, or None if the model cannot say.
+# bags: the character multisets (as sorted strings) the node can produce, or
+#   None if too many; '&' is counted from these, independently of strgen.
+# distinct: gen_count is the number of distinct strings, not just of fillings.
+Model = collections.namedtuple("Model", "template regex outputs gen_count min_len max_len bags distinct")
 
 
 def escape_template(text) -> str:
@@ -546,6 +554,27 @@ def bounded_product(sets):
     return frozenset("".join(parts) for parts in itertools.product(*sets))
 
 
+def bag_sums(bag_sets):
+    """Multisets made by joining one bag from each set, or None if too many."""
+    if any(s is None for s in bag_sets):
+        return None
+    size = 1
+    for s in bag_sets:
+        size *= len(s)
+    if size > 10 * MAX_BAGS:
+        return None
+    bags = frozenset("".join(sorted("".join(parts))) for parts in itertools.product(*bag_sets))
+    return bags if len(bags) <= MAX_BAGS else None
+
+
+def arrangements(bag) -> int:
+    """Distinct orderings of a multiset: len! / prod(multiplicity!)."""
+    n = math.factorial(len(bag))
+    for k in collections.Counter(bag).values():
+        n //= math.factorial(k)
+    return n
+
+
 # Any character except surrogates (which cannot be encoded) may appear in a
 # literal or class, metacharacters included, as long as they are escaped.
 ANY_CHAR = st.characters(blacklist_categories=("Cs",))
@@ -556,7 +585,8 @@ RANGE_START = st.sampled_from(string.ascii_letters + string.digits)
 @st.composite
 def literal_models(draw):
     text = draw(st.text(ANY_CHAR, min_size=1, max_size=5))
-    return Model(escape_template(text), re.escape(text), frozenset([text]), 1, len(text), len(text))
+    bags = frozenset(["".join(sorted(text))])
+    return Model(escape_template(text), re.escape(text), frozenset([text]), 1, len(text), len(text), bags, True)
 
 
 @st.composite
@@ -606,9 +636,19 @@ def class_models(draw):
         outputs = frozenset("".join(p) for r in range(lo, hi + 1) for p in itertools.product(distinct, repeat=r))
     else:
         outputs = None
+    n = len(distinct)
+    if (
+        sum(math.factorial(n + r - 1) // (math.factorial(r) * math.factorial(n - 1)) for r in range(lo, hi + 1))
+        <= MAX_BAGS
+    ):
+        bags = frozenset(
+            "".join(c) for r in range(lo, hi + 1) for c in itertools.combinations_with_replacement(distinct, r)
+        )
+    else:
+        bags = None
     regex = "(?:%s){%d,%d}" % ("|".join(map(re.escape, distinct)), lo, hi)
     gen_count = sum(len(alphabet) ** r for r in range(lo, hi + 1))
-    return Model(f"[{body}]{quantifier}", regex, outputs, gen_count, lo, hi)
+    return Model(f"[{body}]{quantifier}", regex, outputs, gen_count, lo, hi, bags, len(alphabet) == n)
 
 
 def sequence_model(children):
@@ -625,6 +665,8 @@ def sequence_model(children):
         gen_count,
         sum(c.min_len for c in children),
         sum(c.max_len for c in children),
+        bag_sums([c.bags for c in children]),
+        False,  # [a]{0:1}[a]{0:1} fills 4 ways but gives 3 strings
     )
 
 
@@ -634,6 +676,9 @@ def alternation_model(children):
     if all(c.outputs is not None for c in children):
         outputs = frozenset().union(*(c.outputs for c in children))
     counts = [c.gen_count for c in children]
+    bags = None
+    if all(c.bags is not None for c in children):
+        bags = frozenset().union(*(c.bags for c in children))
     return Model(
         "(%s)" % "|".join("(%s)" % c.template for c in children),
         "(?:%s)" % "|".join("(?:%s)" % c.regex for c in children),
@@ -641,6 +686,8 @@ def alternation_model(children):
         None if None in counts else sum(counts),
         min(c.min_len for c in children),
         max(c.max_len for c in children),
+        bags,
+        False,  # branches may overlap
     )
 
 
@@ -653,11 +700,10 @@ def permutation_model(children):
             perms.update("".join(p) for p in itertools.permutations(s))
         if len(perms) <= MAX_OUTPUTS:
             outputs = frozenset(perms)
-    # count() is defined only when every operand is fixed (exactly one value)
-    gen_count = None
-    if all(c.gen_count == 1 for c in children):
-        (fixed,) = bounded_product([c.outputs for c in children])
-        gen_count = strgen.permutation_count(fixed)
+    # '&' counts distinct strings: every arrangement of every multiset of
+    # characters the operands can produce together.
+    bags = bag_sums([c.bags for c in children])
+    gen_count = None if bags is None else sum(arrangements(b) for b in bags)
     lo = sum(c.min_len for c in children)
     hi = sum(c.max_len for c in children)
     return Model(
@@ -668,6 +714,8 @@ def permutation_model(children):
         gen_count,
         lo,
         hi,
+        bags,
+        True,
     )
 
 
@@ -699,17 +747,16 @@ def test_model_renders_match(model, seed):
 @given(template_models)
 @settings(max_examples=400, deadline=None)
 def test_model_count(model):
-    """count() equals the model's generation-space size, or raises when undefined."""
-    sg = SG(model.template)
-    if model.gen_count is None:
-        with pytest.raises(NotImplementedError):
-            sg.count()
-        return
-    count = sg.count()
-    assert count == model.gen_count
+    """count() equals the model's count: distinct strings for '&', fillings elsewhere."""
+    count = SG(model.template).count()  # model templates are far inside the '&' budget
+    if model.gen_count is not None:
+        assert count == model.gen_count
     if model.outputs is not None:
-        # count() measures ways to fill the template, so never undercounts
+        # count() measures ways to fill the template, so never undercounts...
         assert count >= len(model.outputs)
+        if model.distinct:
+            # ...and is exact where the model says so ('&', literals, plain classes)
+            assert count == len(model.outputs)
 
 
 @given(template_models)
@@ -750,6 +797,136 @@ def test_escaped_text_round_trips(text):
 
 
 # ---------------------------------------------------------------------------
+# Exact count() for '&': brute force on small templates, and the feasibility
+# test that the counter rests on checked against exhaustive assignment.
+# ---------------------------------------------------------------------------
+
+
+def brute_shuffle_count(operand_values) -> int:
+    """Distinct strings from shuffling together one value of each operand."""
+    bags = {"".join(sorted("".join(combo))) for combo in itertools.product(*operand_values)}
+    return len({"".join(p) for bag in bags for p in itertools.permutations(bag)})
+
+
+@st.composite
+def small_class(draw):
+    """A class over a few overlapping letters, repeats allowed: (template, values, max length)."""
+    alphabet = draw(st.text("abcd", min_size=1, max_size=4))
+    if draw(st.booleans()):
+        lo = hi = draw(st.integers(0, 3))
+        quantifier = "{%d}" % hi
+    else:
+        lo = draw(st.integers(0, 3))
+        hi = draw(st.integers(lo, 3))
+        quantifier = "{%d:%d}" % (lo, hi)
+    values = {"".join(p) for r in range(lo, hi + 1) for p in itertools.product(set(alphabet), repeat=r)}
+    return f"[{alphabet}]{quantifier}", values, hi
+
+
+@st.composite
+def small_literal(draw):
+    text = draw(st.text("abcd", min_size=1, max_size=3))
+    return text, {text}, len(text)
+
+
+@st.composite
+def small_alternation(draw):
+    branches = draw(st.lists(st.one_of(small_literal(), small_class()), min_size=2, max_size=2))
+    template = "|".join("(%s)" % t for t, _, _ in branches)
+    return template, set().union(*(v for _, v, _ in branches)), max(n for _, _, n in branches)
+
+
+@given(st.lists(st.one_of(small_class(), small_literal(), small_alternation()), min_size=2, max_size=3))
+@settings(max_examples=300, deadline=None)
+def test_shuffle_count_matches_brute_force(operands):
+    assume(sum(n for _, _, n in operands) <= 6)  # at most 6! orderings per multiset
+    template = "&".join("(%s)" % t for t, _, _ in operands)
+    assert SG(template).count() == brute_shuffle_count([v for _, v, _ in operands]), template
+
+
+def feasible_by_assignment(x, sigs, lo, hi) -> bool:
+    """Try every way of handing group i's x[i] characters to the operands in sigs[i]."""
+    per_group = []
+    for xi, s in zip(x, sigs):
+        targets = sorted(s)
+        ways = [split for split in itertools.product(range(xi + 1), repeat=len(targets)) if sum(split) == xi]
+        per_group.append([dict(zip(targets, split)) for split in ways])
+    for choice in itertools.product(*per_group):
+        got = [sum(share.get(j, 0) for share in choice) for j in range(len(lo))]
+        if all(a <= g <= b for a, g, b in zip(lo, got, hi)):
+            return True
+    return False
+
+
+@st.composite
+def flow_problems(draw):
+    k = draw(st.integers(1, 3))
+    m = draw(st.integers(1, 4))
+    sigs = [frozenset(draw(st.sets(st.integers(0, k - 1)))) for _ in range(m)]
+    x = [draw(st.integers(0, 3)) for _ in range(m)]
+    lo = [draw(st.integers(0, 4)) for _ in range(k)]
+    hi = [a + draw(st.integers(0, 3)) for a in lo]
+    return x, sigs, lo, hi
+
+
+@given(flow_problems())
+@settings(max_examples=1000, deadline=None)
+def test_shuffle_feasible_matches_exhaustive_assignment(problem):
+    """The Hall-type conditions agree with trying every assignment, length ranges included."""
+    assert strgen._shuffle_feasible(*problem) == feasible_by_assignment(*problem), problem
+
+
+@given(st.lists(st.tuples(st.integers(0, 3), st.integers(0, 3)).map(sorted), max_size=4), st.integers(0, 12))
+def test_bounded_composition_count_matches_enumeration(bounds, top):
+    expected = sum(len(list(strgen._bounded_compositions(total, bounds))) for total in range(top + 1))
+    assert strgen._count_bounded_compositions(bounds, 0, top) == expected
+
+
+@pytest.mark.parametrize(
+    "template, expected",
+    [
+        (r"[ab]&[bc]", 7),
+        (r"[ab]&[ab]", 4),
+        (r"[aab]&c", 4),  # the class is a set: ac ca bc cb
+        (r"[\d]{2}&[\d]{1}", 1000),  # every 3-digit string
+        (r"[a]{1:2}&[a]{1:2}", 3),
+        (r"(ab|[cd])&a", 7),  # aab aba baa, ac ca ad da
+        (r"x([ab]&(c[ab]))", 12),  # nested sequence inside '&'
+        (r"[ab]&([bc]&c)", 15),  # nested '&' flattens into the outer one
+        (r"[ab]{0}&[cd]{0}", 1),
+    ],
+)
+def test_shuffle_count_regressions(template, expected):
+    assert SG(template).count() == expected
+
+
+def test_shuffle_count_large_alphabet_is_fast():
+    start = time.perf_counter()
+    assert SG(r"[\w\p]{10}&[\p]{2}").count() == 452712008749262032601088
+    assert time.perf_counter() - start < 1
+
+
+def test_shuffle_count_over_budget_raises(capsys):
+    template = r"[ab]{0:9}&[bc]{0:9}&[cd]{0:9}&[de]{0:9}"
+    with pytest.raises(NotImplementedError, match="SHUFFLE_COUNT_BUDGET"):
+        SG(template).count()
+    SG(template).dump()
+    assert "Potential outcome count: n/a" in capsys.readouterr().out
+
+
+def test_shuffle_count_source_operand_raises():
+    with pytest.raises(NotImplementedError):
+        SG(r"${v}&[ab]").count(v=["x"])
+
+
+def test_shuffle_count_leaves_rng_untouched():
+    template = r"[ab]{1:3}&([cd]|e)&f"
+    counted = SG(template, seed=7)
+    counted.count()
+    assert counted.render_list(20) == SG(template, seed=7).render_list(20)
+
+
+# ---------------------------------------------------------------------------
 # Fuzzing: arbitrary input must parse or raise SG.SyntaxError -- nothing else.
 # ---------------------------------------------------------------------------
 
@@ -778,7 +955,7 @@ def test_fuzz_parse_or_syntax_error(text):
     try:
         assert sg.count() >= 1
     except NotImplementedError:
-        pass  # sources and '&' over varying operands
+        pass  # sources, or a '&' over the counting budget
 
 
 # ---------------------------------------------------------------------------
