@@ -44,3 +44,7 @@ nosetests.xml
 .mr.developer.cfg
 .project
 .pydevproject
+
+# Scratch output from Claude sessions
+Claude outputs/
+.claude/
