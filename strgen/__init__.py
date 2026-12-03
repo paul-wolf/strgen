@@ -31,13 +31,14 @@
 # Original author: paul.wolf@yewleaf.com
 
 
+import collections.abc
 import os
 import random
 import string
+import threading
 import types
 import typing
-import math
-import itertools
+import weakref
 from abc import ABC, abstractmethod
 from collections import Counter, namedtuple
 from math import factorial
@@ -68,15 +69,13 @@ def permutation_count(s):
 def randomizer_factory(seed) -> random.Random:
     """Return class instance that will provide randint, choice, shuffle.
 
-    If there is a seed, we need to use Random.
+    If there is a seed, we need to use Random. ``0`` is a valid seed, so test
+    against None rather than truthiness.
 
     """
-    if seed:
+    if seed is not None:
         return random.Random(seed)
-    try:
-        return random.SystemRandom()
-    except Exception:
-        return random.Random()
+    return random.SystemRandom()
 
 
 class BufferedSecureRandom(random.Random):
@@ -98,22 +97,36 @@ class BufferedSecureRandom(random.Random):
         SG(r"[\\w\\p]{32}", randomizer=SG.BufferedSecureRandom()).render_set(50000)
 
     Being entropy-based, it ignores seeding.
+
+    An instance is safe to share between threads (buffer access is locked) and
+    across ``os.fork()``: a forked child discards the buffer it inherited, so
+    parent and child never hand out the same bytes.
     """
 
     def __init__(self, bufsize=1 << 20):
         self._buf = b""
         self._i = 0
         self._bufsize = bufsize
+        self._lock = threading.Lock()
         super().__init__()
+        _buffered_instances.add(self)
+
+    def _reset_after_fork(self):
+        """Drop entropy inherited from the parent process; it is not ours to use."""
+        self._buf = b""
+        self._i = 0
+        # the parent may have held the lock at fork time; never inherit that
+        self._lock = threading.Lock()
 
     def _take(self, n):
         """Return n fresh random bytes, refilling the buffer when needed."""
-        if self._i + n > len(self._buf):
-            self._buf = os.urandom(max(n, self._bufsize))
-            self._i = 0
-        chunk = self._buf[self._i : self._i + n]
-        self._i += n
-        return chunk
+        with self._lock:
+            if self._i + n > len(self._buf):
+                self._buf = os.urandom(max(n, self._bufsize))
+                self._i = 0
+            chunk = self._buf[self._i : self._i + n]
+            self._i += n
+            return chunk
 
     def random(self):
         """Return a 53-bit float in [0.0, 1.0), as SystemRandom.random does."""
@@ -154,6 +167,20 @@ class BufferedSecureRandom(random.Random):
         raise NotImplementedError("BufferedSecureRandom is entropy-based; state cannot be saved or restored")
 
     getstate = setstate = _notimplemented
+
+
+# Every live BufferedSecureRandom, so a forked child can wipe the buffers it
+# inherited. Without this, parent and child would draw identical "random" bytes.
+_buffered_instances = weakref.WeakSet()
+
+
+def _reset_buffered_instances_after_fork():
+    for rng in list(_buffered_instances):
+        rng._reset_after_fork()
+
+
+if hasattr(os, "register_at_fork"):  # POSIX only; there is no fork on Windows
+    os.register_at_fork(after_in_child=_reset_buffered_instances_after_fork)
 
 
 class StringGenerator:
@@ -218,7 +245,7 @@ class StringGenerator:
     }
     string_code_help = {
         "d": "digits",
-        "w": "_" + "ascii_letters + digits",
+        "w": "_ + ascii_letters + digits",
         "W": "whitespace + punctuation",
         "s": "whitespace",
         "p": "punctuation",
@@ -322,8 +349,12 @@ class StringGenerator:
             """
             operand_counts = [node.count(randomizer, **kwargs) for node in self.seq]
             if all(c == 1 for c in operand_counts):
-                # every operand is fixed, so the multiset of characters is known
-                chars = "".join(node.render(randomizer, **kwargs) for node in self.seq)
+                # Every operand is fixed, so the multiset of characters is known.
+                # Render with a throwaway RNG: a fixed operand gives the same
+                # output whatever the RNG, and drawing from the caller's RNG here
+                # would shift a seeded generator's subsequent renders.
+                scratch = random.Random(0)
+                chars = "".join(node.render(scratch, **kwargs) for node in self.seq)
                 return permutation_count(chars)
             raise NotImplementedError(
                 "count() is undefined for '&' over operands that are not fixed; "
@@ -367,11 +398,8 @@ class StringGenerator:
 
         def __init__(self, chars, start, cnt):
             self.chars = chars
-            try:
-                self.start = int(start)
-                self.cnt = int(cnt)
-            except Exception as e:
-                raise e
+            self.start = int(start)
+            self.cnt = int(cnt)
 
         def render(self, randomizer, **kwargs):
             if self.start > -1:
@@ -409,22 +437,22 @@ class StringGenerator:
             self.source = source
 
         def render(self, randomizer, **kwargs):
-            src = kwargs.get(self.source) if self.source in kwargs else ""
-            if isinstance(
-                src,
-                (
-                    list,
-                    set,
-                    tuple,
-                ),
-            ):
+            src = kwargs.get(self.source, "")
+            if isinstance(src, (list, tuple)):
                 return str(randomizer.choice(src))
+            if isinstance(src, (set, frozenset)):
+                # choice() needs indexing. Sort when possible so a seeded
+                # generator stays deterministic regardless of hash ordering.
+                try:
+                    members = sorted(src)
+                except TypeError:
+                    members = list(src)
+                return str(randomizer.choice(members))
             if callable(src):
                 return str(src())
-            elif isinstance(src, types.GeneratorType):
+            if isinstance(src, (types.GeneratorType, collections.abc.Iterator)):
                 return str(next(src))
-            else:
-                return str(src)
+            return str(src)
 
         def count(self, randomizer, **kwargs):
             """Since a source name can be a callable, we can't say what the count
@@ -440,7 +468,7 @@ class StringGenerator:
             return f"{self.__class__.__name__}: {self.source}"
 
         def __str__(self):
-            return str(self)
+            return "${%s}" % self.source
 
     def __init__(self, pattern, uaf=10, randomizer=None, seed=None):
         self.pattern = pattern
@@ -455,7 +483,7 @@ class StringGenerator:
                 and hasattr(randomizer, "choices")
                 and hasattr(randomizer, "shuffle")
             ):
-                Exception(
+                raise TypeError(
                     "The randomizer class instance must provide at least these methods: "
                     "randint, choice, choices, shuffle"
                 )
@@ -464,15 +492,12 @@ class StringGenerator:
             self.randomizer = randomizer_factory(seed)
 
     def getCharacterRange(self, f, t):
-        chars = ""
         # support z-a as a range
         if not ord(f) < ord(t):
             f, t = t, f
         if (ord(t) - ord(f)) > 10000:  # protect against large sets ?
-            raise Exception("character range too large: %s - %s: %s" % (f, t, ord(t) - ord(f)))
-        for c in range(ord(f), ord(t) + 1):
-            chars += chr(c)
-        return chars
+            raise StringGenerator.SyntaxError("character range too large: %s - %s: %s" % (f, t, ord(t) - ord(f)))
+        return "".join(map(chr, range(ord(f), ord(t) + 1)))
 
     # ----- Tokenizer ------------------------------------------------------
 
@@ -577,12 +602,18 @@ class StringGenerator:
                 digits = "0"
                 prev_was_separator = True
                 continue
-            if tok.type == "CHAR" and tok.value.isnumeric():
+            # ASCII digits only: str.isnumeric() also accepts '²', '½', etc.,
+            # which int() then rejects with a raw ValueError
+            if tok.type == "CHAR" and tok.value in string.digits:
                 digits += tok.value
                 prev_was_separator = False
                 continue
             raise StringGenerator.SyntaxError("non-digit in count")
-        return [start, int(digits)]
+        end = int(digits)
+        if start > end:
+            # caught here rather than as a ValueError from randint() on every render
+            raise StringGenerator.SyntaxError("quantifier range is reversed: {%d:%d}" % (start, end))
+        return [start, end]
 
     def _parse_character_class(self):
         """Parse a [...] class with individual members, ranges and shortcuts.
@@ -756,13 +787,16 @@ class StringGenerator:
         """Print the parse tree and then call render for an example."""
         import sys
 
-        if not self.seq:
-            self.seq = self._parse()
         print("StringGenerator version: %s" % (__version__))
         print("Python version: %s" % sys.version)
         print(f"Random method provider class: {self.randomizer.__class__.__name__}")
         self.seq.dump()
-        print(f"Potential outcome count: {self.count()}")
+        try:
+            outcome_count = self.count(**kwargs)
+        except NotImplementedError:
+            # sources and '&' over varying operands have no well-defined count
+            outcome_count = "n/a"
+        print(f"Potential outcome count: {outcome_count}")
         print("Example result:")
         if cnt:
             return self.render_list(cnt, **kwargs)
@@ -785,6 +819,7 @@ class StringGenerator:
         """
 
         rendered_list = []
+        seen = set()  # O(1) membership; rendered_list keeps the order
         i = 0
         total_attempts = 0
         while True:
@@ -794,7 +829,8 @@ class StringGenerator:
                 raise StringGenerator.UniquenessError("couldn't satisfy uniqueness")
             s = self.render(**kwargs)
             if unique:
-                if s not in rendered_list:
+                if s not in seen:
+                    seen.add(s)
                     rendered_list.append(s)
                     i += 1
             else:

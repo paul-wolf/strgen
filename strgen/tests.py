@@ -385,10 +385,10 @@ class TestSG(unittest.TestCase):
         assert a_second == ref.render()
 
     def test_custom_bad_randomizer(self):
+        """A randomizer missing required methods is rejected at construction."""
         pattern = r"[\w]{10}&([\d]{10}|M3W9MF_lH3906I14O50)"
-        sg = SG(pattern, randomizer=CustomBadRandomizer())
-        with self.assertRaises(AttributeError):
-            sg.render()
+        with self.assertRaises(TypeError):
+            SG(pattern, randomizer=CustomBadRandomizer())
 
     def test_custom_randomizer(self):
         pattern = r"[\w]{10}&([\d]{10}|M3W9MF_lH3906I14O50)"
