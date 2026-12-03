@@ -1,0 +1,88 @@
+# StringGenerator (strgen)
+
+> Python library that generates random strings from a compact template language. It looks like regular expressions but describes how to *generate* strings, not match them, and many regex habits do not carry over. Install with `pip install StringGenerator`; import with `from strgen import StringGenerator as SG`. No dependencies beyond the standard library.
+
+Use it for passwords, tokens, voucher codes, IDs and structured test data:
+
+```python
+from strgen import StringGenerator as SG
+
+SG(r"[\l\d]{10:14}&[\u]&[\d]{2}&[\p]{2}").render()   # password: >=1 uppercase, >=2 digits, >=2 punctuation
+SG(r"[0-9a-f]{32}").render()                           # lowercase hex token
+SG(r"[\u\d]{4}-[\u\d]{4}-[\u\d]{4}").render_set(1000)  # 1000 unique voucher codes
+SG(r"ORD-[\d]{6}", seed=42).render()                   # reproducible test data (not for secrets)
+```
+
+## Template language
+
+- **Literal**: any text, e.g. `ORD-`. Rendered as-is.
+- **Character class**: `[...]` picks one character, e.g. `[a-z0-9_]`. Ranges use `-`; `[z-a]` is the same as `[a-z]`.
+- **Quantifier**: `{n}`, `{m:n}` or `{m-n}` directly after a class sets its length, e.g. `[\d]{4:8}`. `{:8}` means `{0:8}`.
+- **Group**: `(...)` contains literals, classes and other groups.
+- **OR**: `a|b` picks one operand, each with equal probability.
+- **Shuffle**: `a&b` concatenates what all operands produce and shuffles the characters. It is the way to guarantee minimum counts: `[\l]{8}&[\d]{2}` is 10 characters with at least 2 digits, in random positions.
+- **Source**: `${name}` inserts a value passed as a keyword argument: `SG("Hi ${who}").render(who=["Ann", "Bo"])`. A list, tuple or set gives a random member; a callable is called; an iterator gives its next value; anything else goes through `str()`.
+- **Special characters**: `[ ] { } ( ) | & $ \`. Escape them with a backslash to get them literally, e.g. `\$`, `\(`, `\\`.
+
+Character set codes (only inside `[...]`):
+
+| Code | Characters |
+|------|------------|
+| `\d` | `0-9` |
+| `\w` | `_`, `a-z`, `A-Z`, `0-9` |
+| `\l` | `a-z`, `A-Z` |
+| `\c` | `a-z` |
+| `\u`, `\U` | `A-Z` |
+| `\h` | `0-9a-fA-F` (both cases, 22 characters) |
+| `\o` | `0-7` |
+| `\p` | ASCII punctuation (`string.punctuation`) |
+| `\s` | whitespace (`string.whitespace`) |
+| `\W` | whitespace plus punctuation |
+| `\r` | all printable ASCII (`string.printable`) |
+
+## Gotchas
+
+- **Use raw strings**: `r"[\u]{8}"`. In a normal string, `"\u..."` is a Python Unicode escape. In f-strings, double the quantifier braces: `rf"[\d]{{4}}{suffix}"`.
+- **Quantifiers only follow a character class.** `a{3}`, `(ab){3}` and `[a] {3}` are syntax errors. Use `[a]{3}` to repeat one character. Groups cannot be repeated, so write them out.
+- **`|` and `&` take a single element on each side**: one literal, one class with its quantifier, one source or one group. A run of plain characters is one literal, so `abc|def` works. But `(ab[xy]|cd)` produces `abx`, `aby` or `abcd`: only `[xy]` is an alternative. Write `((ab[xy])|cd)`. Likewise `[\d]{8}xxx&yyy` means `[\d]{8}(xxx&yyy)`.
+- **Codes are not regex classes.** `\W` is whitespace plus punctuation, not "non-word". `\r` is all printable characters, not carriage return. `\h` is mixed-case hex; for lowercase hex write `[0-9a-f]`.
+- **There are no escape sequences like `\n` or `\t`.** In a raw string, `\n` is the letter `n`. Put a real newline in the template (non-raw `"\n"`) or use `[\s]`.
+- **Outside a class, codes are plain letters.** `r"\d"` renders `d`.
+- **No regex features.** `.`, `*`, `+`, `?` and `^` are ordinary literal characters. `[^ab]` is the set `^`, `a`, `b`, not a negation. There are no anchors, lookarounds, backreferences or Kleene star.
+- **Hyphens in a class**: escape them, `[a\-z]`. A trailing unescaped hyphen, `[a-]`, is a syntax error.
+- **Spaces are literal**: `(a & b)` includes spaces in the output.
+- **Quantifier ranges must be closed and ordered**: `{4:}` and `{8:4}` are syntax errors.
+- **Weighting**: every class entry is equally likely, so duplicates add weight. `[\l\u]` contains each uppercase letter twice. `|` picks each operand equally, whatever its size. `{m:n}` picks the length uniformly, so short strings are individually more likely than long ones.
+- **Ranges are capped** at 10,000 code points each. Combine several ranges in one class for more.
+- **Silently tolerated input**: an unterminated class `[ab` renders zero or one character, a trailing backslash is dropped, and a missing `${source}` renders as an empty string.
+
+## Randomness and security
+
+- The default randomizer is `random.SystemRandom` (cryptographically secure). Use it for secrets.
+- `seed=` switches to Mersenne Twister (`random.Random`): fast and reproducible, **not** for secrets.
+- `randomizer=SG.BufferedSecureRandom()` is secure like `SystemRandom` but much faster for bulk generation.
+- A custom randomizer must provide `randint`, `choice`, `choices` and `shuffle`.
+
+## Methods
+
+- `render(**sources)`: one string.
+- `render_set(n, **sources)`: a set of `n` unique strings. Prefer it for uniqueness. It raises `SG.UniquenessError` if the template cannot produce enough distinct strings.
+- `render_list(n, unique=False, progress_callback=None, **sources)`: a list, with duplicates allowed unless `unique=True`. With `unique=True` it gives up after `n * uaf` attempts (`uaf=10` by default), so it can fail when `n` is close to the template's total number of outputs.
+- `count()`: the size of the template's sample space, for example to estimate entropy (`log2(count())`) or collision odds. It assumes classes have no duplicate characters, `|` branches don't overlap, and variable-length parts don't produce the same string two ways; otherwise it overcounts. It is exact for `&`. It raises `NotImplementedError` for templates with `${source}` and for very large `&` counts.
+- `dump()`: prints the parse tree, the count and a sample. Use it to check how a template groups.
+- Malformed templates raise `SG.SyntaxError` when constructed.
+
+## Docs
+
+- [Usage](https://strgen.readthedocs.io/en/latest/usage.html): the full template language
+- [Syntactical details](https://strgen.readthedocs.io/en/latest/syntax.html): operator grouping
+- [Recipes](https://strgen.readthedocs.io/en/latest/recipes.html): common templates
+- [Seeding and custom randomization](https://strgen.readthedocs.io/en/latest/randomizer.html)
+- [count()](https://strgen.readthedocs.io/en/latest/count.html): what the count means
+
+## Optional
+
+- [render_set() vs. render_list()](https://strgen.readthedocs.io/en/latest/render_set.html)
+- [Progress callbacks](https://strgen.readthedocs.io/en/latest/progress.html)
+- [Debugging templates](https://strgen.readthedocs.io/en/latest/debugging.html)
+- [API reference](https://strgen.readthedocs.io/en/latest/api.html)

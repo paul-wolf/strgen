@@ -44,6 +44,9 @@ exclude_patterns = [".venv", "_build", "Thumbs.db", ".DS_Store"]
 
 html_theme = "sphinx_rtd_theme"
 
+# Publish llms.txt (kept in the repo root) next to the built pages, e.g. /en/latest/llms.txt.
+html_extra_path = ["../llms.txt"]
+
 # Show the build time in every page footer ("Last updated on ...").
 html_last_updated_fmt = "%Y-%m-%d %H:%M UTC"
 html_last_updated_use_utc = True
