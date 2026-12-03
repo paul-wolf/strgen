@@ -3,7 +3,7 @@
 ## Project Structure & Module Organization
 - Core package is `strgen/`; `__init__.py` exports the generator plus `countries.py` data.
 - Tests reside in `strgen/tests.py` so runtime and coverage logic evolve together; keep fixtures lightweight because Hypothesis already stresses edge cases.
-- Docs live in `docs/` with a Sphinx `Makefile`; commit `_build/` output only on tagged releases.
+- Docs live in `docs/` as Markdown pages (MyST) built by Sphinx with the `Makefile`; `docs/index.md` includes the intro from `README.md`, so edit that text in the README. Commit `_build/` output only on tagged releases.
 - Repo root holds tooling (`cover.sh`, `setup.py`, `pyproject.toml`, `requirements.txt`); update when packaging assumptions change.
 
 ## Build, Test, and Development Commands

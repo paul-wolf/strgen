@@ -3,3 +3,4 @@
 # installs only what Sphinx needs.
 sphinx>=7,<9
 sphinx_rtd_theme>=3,<4
+myst-parser>=4,<6
