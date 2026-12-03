@@ -356,23 +356,17 @@ class StringGenerator:
     similar to regular expressions but fundamentally different in
     purpose.
 
-    Usage:
+    Usage::
 
-       StringGenerator(<template>).render()
+        StringGenerator(template).render()
+        StringGenerator(template).render_set(10)
 
-    or:
+    The first produces one string; the second a set of 10 strings that
+    are unique. For example::
 
-       StringGenerator(<template>).render_list(10, unique=True)
+        StringGenerator(r"[\\d]{10}").render_set(10)
 
-    The latter produces a list of 10 strings that are unique within
-    the list.
-
-    Example:
-
-       `StringGenerator(r"[\\d]{10}").render_list(10, unique=True)`
-
-    This generates 10 unique strings containing digits. Each will be
-    10 characters in length.
+    generates 10 unique strings of 10 digits each.
 
     """
 
@@ -930,7 +924,7 @@ class StringGenerator:
         """Produce a randomized string that fits the template/pattern.
 
         Args:
-            None
+            **kwargs: values for ``${name}`` sources in the template.
 
         Returns:
             The generated string.
@@ -951,7 +945,7 @@ class StringGenerator:
           ``[a\d\d]``) counts each repeat as a separate option and overcounts.
           The generator also weights repeated characters more heavily when
           rendering, so this number reflects that weighting.
-        * **Alternation (``|``) branches are disjoint.** The count sums the
+        * **Alternation branches are disjoint** (``|``). The count sums the
           branch sizes, which equals the number of distinct results only if no
           two branches can produce the same string; overlapping branches
           overcount.
@@ -1050,14 +1044,14 @@ class StringGenerator:
         Returns:
             set
 
-        This is like `render_list(n, unique=True)` but will not take a callback and returns a set.
-        It will be much faster than `render_list()`.
+        This is like ``render_list(n, unique=True)`` but does not take a
+        progress callback and returns a set.
 
         Feasibility is not checked up front (``count()`` can be slow on large
         ranges). Instead, if ``unique_attempts_factor * max(cnt, 1000)`` draws
         in a row add no new string, the template is taken to be unable to
         produce ``cnt`` distinct strings and UniquenessError is raised. So this
-        raises rather than looping forever:
+        raises rather than looping forever::
 
             SG("[123]{2}").render_set(100)
 
