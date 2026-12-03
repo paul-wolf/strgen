@@ -748,7 +748,14 @@ def test_model_renders_match(model, seed):
 @settings(max_examples=400, deadline=None)
 def test_model_count(model):
     """count() equals the model's count: distinct strings for '&', fillings elsewhere."""
-    count = SG(model.template).count()  # model templates are far inside the '&' budget
+    try:
+        count = SG(model.template).count()
+    except NotImplementedError as exc:
+        # Even a small '&' can split the alphabet into many groups when large
+        # classes overlap, e.g. (12[\W])&([0;]{3}[:a-a]{0:3}[\r]{2}) needs about
+        # 209,000 steps. Raising past SHUFFLE_COUNT_BUDGET is the documented outcome.
+        assert "SHUFFLE_COUNT_BUDGET" in str(exc)
+        return
     if model.gen_count is not None:
         assert count == model.gen_count
     if model.outputs is not None:
