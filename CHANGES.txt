@@ -46,6 +46,10 @@ render_set()'s new stall detection.
 Tests: add model-based Hypothesis tests that generate random templates with an
 independent model of their valid outputs and count, and fuzz the parser.
 
+CI: test Python 3.10-3.14 with current GitHub Actions. Python 3.7-3.9 remain
+supported (python_requires >= 3.7) but are no longer tested in CI, because
+setup-python has no builds of them for current runners.
+
 Changes 0.5.1
 ------------------------------------
 Make count() over the shuffle operator '&' deterministic: it now computes the
