@@ -41,7 +41,10 @@ Performance: render_list(unique=True) is linear rather than quadratic.
 
 Docs: note that overlapping character codes weight output like repeated ones
 (``[\l\u]`` makes uppercase letters twice as likely), and describe
-render_set()'s new stall detection.
+render_set()'s new stall detection. Explain that each operand of '|' and '&' is
+a single element, so ``(ab[xy]|cd)`` always starts with ``ab``; parenthesise a
+multi-element alternative. The docs are now Markdown (MyST), and llms.txt
+summarises the template language for LLM tools.
 
 Tests: add model-based Hypothesis tests that generate random templates with an
 independent model of their valid outputs and count, and fuzz the parser.

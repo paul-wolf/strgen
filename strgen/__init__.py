@@ -44,7 +44,7 @@ from abc import ABC, abstractmethod
 from collections import Counter, namedtuple
 from math import factorial
 
-__version__ = "0.5.1"
+__version__ = "0.6.0"
 __author__ = "Paul Wolf"
 __license__ = "BSD"
 
